@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""
+Catalog Management System - single-file CLI using SQLite.
+
+Usage examples:
+  python catalog.py init
+  python catalog.py add --sku SKU1 --name "Screwdriver" --category Tools --price 199 --quantity 10
+  python catalog.py list
+  python catalog.py get --id 1
+  python catalog.py update --id 1 --price 249 --quantity 12
+  python catalog.py delete --id 1
+  python catalog.py search --q screwdriver
+  python catalog.py export --file out.csv
+  python catalog.py import --file in.csv
+"""
+
+import argparse
+import sqlite3
+import csv
+import sys
+from datetime import datetime
+from typing import Optional, List, Dict
+
+DB_FILE = "catalog.db"
+
+# ---------- Database helpers ----------
+def get_conn():
+    return sqlite3.connect(DB_FILE)
+
+def init_db():
+    with get_conn() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sku TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                category TEXT,
+                price REAL NOT NULL CHECK (price >= 0),
+                quantity INTEGER NOT NULL CHECK (quantity >= 0),
+                description TEXT,
+                created_at TEXT NOT NULL
+            );
+        """)
+    print(f"[OK] DB initialized (file: {DB_FILE})")
+
+# ---------- Model operations ----------
+def add_item(sku: str, name: str, category: Optional[str], price: float, quantity: int, description: Optional[str]):
+    if price < 0:
+        raise ValueError("price must be >= 0")
+    if quantity < 0:
+        raise ValueError("quantity must be >= 0")
+
+    now = datetime.utcnow().isoformat()
+    with get_conn() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "INSERT INTO items (sku, name, category, price, quantity, description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (sku, name, category, price, quantity, description, now)
+            )
+            conn.commit()
+            print(f"[OK] Inserted item id={cur.lastrowid}")
+        except sqlite3.IntegrityError as e:
+            raise RuntimeError(f"DB error: {e}")
+
+def list_items(limit: int = 100, offset: int = 0):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT id, sku, name, category, price, quantity, created_at FROM items ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset))
+        rows = cur.fetchall()
+    if not rows:
+        print("[INFO] No items found.")
+    else:
+        print(f"{'id':>3}  {'sku':<12}  {'name':<30}  {'cat':<10}  {'price':>8}  {'qty':>4}  {'created_at'}")
+        print("-"*90)
+        for r in rows:
+            print(f"{r[0]:>3}  {r[1]:<12}  {r[2]:<30}  {str(r[3])[:10]:<10}  {r[4]:8.2f}  {r[5]:4d}  {r[6]}")
+
+def get_item(item_id: int) -> Optional[Dict]:
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM items WHERE id = ?", (item_id,))
+        r = cur.fetchone()
+    if not r:
+        print(f"[WARN] Item id={item_id} not found.")
+        return None
+    cols = ["id","sku","name","category","price","quantity","description","created_at"]
+    item = dict(zip(cols, r))
+    for k,v in item.items():
+        print(f"{k:12}: {v}")
+    return item
+
+def update_item(item_id: int, sku: Optional[str], name: Optional[str], category: Optional[str],
+                price: Optional[float], quantity: Optional[int], description: Optional[str]):
+    fields = []
+    values = []
+    if sku is not None:
+        fields.append("sku = ?"); values.append(sku)
+    if name is not None:
+        fields.append("name = ?"); values.append(name)
+    if category is not None:
+        fields.append("category = ?"); values.append(category)
+    if price is not None:
+        if price < 0: raise ValueError("price must be >= 0")
+        fields.append("price = ?"); values.append(price)
+    if quantity is not None:
+        if quantity < 0: raise ValueError("quantity must be >= 0")
+        fields.append("quantity = ?"); values.append(quantity)
+    if description is not None:
+        fields.append("description = ?"); values.append(description)
+
+    if not fields:
+        print("[INFO] Nothing to update.")
+        return
+
+    values.append(item_id)
+    sql = f"UPDATE items SET {', '.join(fields)} WHERE id = ?"
+    with get_conn() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute(sql, tuple(values))
+            conn.commit()
+            if cur.rowcount == 0:
+                print(f"[WARN] Item id={item_id} not found.")
+            else:
+                print(f"[OK] Updated item id={item_id}")
+        except sqlite3.IntegrityError as e:
+            raise RuntimeError(f"DB error: {e}")
+
+def delete_item(item_id: int):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM items WHERE id = ?", (item_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            print(f"[WARN] Item id={item_id} not found.")
+        else:
+            print(f"[OK] Deleted item id={item_id}")
+
+def search_items(query: str, limit: int = 100):
+    q = f"%{query.lower()}%"
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, sku, name, category, price, quantity
+            FROM items
+            WHERE LOWER(sku) LIKE ? OR LOWER(name) LIKE ? OR LOWER(category) LIKE ? OR LOWER(description) LIKE ?
+            ORDER BY id DESC LIMIT ?
+        """, (q,q,q,q,limit))
+        rows = cur.fetchall()
+    if not rows:
+        print("[INFO] No matches.")
+        return
+    print(f"{'id':>3}  {'sku':<12}  {'name':<30}  {'cat':<10}  {'price':>8}  {'qty':>4}")
+    print("-"*80)
+    for r in rows:
+        print(f"{r[0]:>3}  {r[1]:<12}  {r[2]:<30}  {str(r[3])[:10]:<10}  {r[4]:8.2f}  {r[5]:4d}")
+
+# ---------- CSV import/export ----------
+def export_csv(filepath: str):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT sku,name,category,price,quantity,description,created_at FROM items ORDER BY id ASC")
+        rows = cur.fetchall()
+    with open(filepath, "w", newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(["sku","name","category","price","quantity","description","created_at"])
+        writer.writerows(rows)
+    print(f"[OK] Exported {len(rows)} rows to {filepath}")
+
+def import_csv(filepath: str, skip_duplicates: bool = True):
+    count = 0
+    with open(filepath, "r", encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        with get_conn() as conn:
+            cur = conn.cursor()
+            for row in reader:
+                sku = row.get("sku") or row.get("SKU")
+                name = row.get("name") or "Unnamed"
+                try:
+                    price = float(row.get("price") or 0)
+                except ValueError:
+                    price = 0.0
+                try:
+                    quantity = int(float(row.get("quantity") or 0))
+                except ValueError:
+                    quantity = 0
+                category = row.get("category")
+                description = row.get("description")
+                created_at = row.get("created_at") or datetime.utcnow().isoformat()
+                if not sku:
+                    print("[WARN] skipping row with no SKU")
+                    continue
+                try:
+                    cur.execute("INSERT INTO items (sku,name,category,price,quantity,description,created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (sku, name, category, price, quantity, description, created_at))
+                    count += 1
+                except sqlite3.IntegrityError:
+                    if skip_duplicates:
+                        print(f"[SKIP] duplicate SKU {sku}")
+                        continue
+                    else:
+                        raise
+            conn.commit()
+    print(f"[OK] Imported {count} new rows from {filepath}")
+
+# ---------- CLI ----------
+def parse_args():
+    p = argparse.ArgumentParser(prog="catalog.py")
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    sp_init = sp.add_parser("init", help="initialize DB")
+
+    sp_add = sp.add_parser("add", help="add item")
+    sp_add.add_argument("--sku", required=True)
+    sp_add.add_argument("--name", required=True)
+    sp_add.add_argument("--category", default=None)
+    sp_add.add_argument("--price", type=float, required=True)
+    sp_add.add_argument("--quantity", type=int, default=0)
+    sp_add.add_argument("--description", default=None)
+
+    sp_list = sp.add_parser("list", help="list items")
+    sp_list.add_argument("--limit", type=int, default=100)
+    sp_list.add_argument("--offset", type=int, default=0)
+
+    sp_get = sp.add_parser("get", help="get item by id")
+    sp_get.add_argument("--id", type=int, required=True)
+
+    sp_update = sp.add_parser("update", help="update item by id")
+    sp_update.add_argument("--id", type=int, required=True)
+    sp_update.add_argument("--sku")
+    sp_update.add_argument("--name")
+    sp_update.add_argument("--category")
+    sp_update.add_argument("--price", type=float)
+    sp_update.add_argument("--quantity", type=int)
+    sp_update.add_argument("--description")
+
+    sp_delete = sp.add_parser("delete", help="delete item by id")
+    sp_delete.add_argument("--id", type=int, required=True)
+
+    sp_search = sp.add_parser("search", help="search items")
+    sp_search.add_argument("--q", required=True)
+    sp_search.add_argument("--limit", type=int, default=100)
+
+    sp_export = sp.add_parser("export", help="export CSV")
+    sp_export.add_argument("--file", required=True)
+
+    sp_import = sp.add_parser("import", help="import CSV")
+    sp_import.add_argument("--file", required=True)
+    sp_import.add_argument("--skip-duplicates", action="store_true", default=True)
+
+    return p.parse_args()
+
+def main():
+    args = parse_args()
+    try:
+        if args.cmd == "init":
+            init_db()
+        elif args.cmd == "add":
+            add_item(args.sku, args.name, args.category, args.price, args.quantity, args.description)
+        elif args.cmd == "list":
+            list_items(limit=args.limit, offset=args.offset)
+        elif args.cmd == "get":
+            get_item(args.id)
+        elif args.cmd == "update":
+            update_item(args.id, args.sku, args.name, args.category, args.price, args.quantity, args.description)
+        elif args.cmd == "delete":
+            delete_item(args.id)
+        elif args.cmd == "search":
+            search_items(args.q, limit=args.limit)
+        elif args.cmd == "export":
+            export_csv(args.file)
+        elif args.cmd == "import":
+            import_csv(args.file, skip_duplicates=args.skip_duplicates)
+        else:
+            print("Unknown command")
+    except Exception as e:
+        print(f"[ERROR] {e}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
